@@ -1,5 +1,4 @@
 #include "modem.h"
-#include "zephyr/sys/util_macro.h"
 #include <zephyr/drivers/uart.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
@@ -120,58 +119,14 @@ static void modem_flush(void)
     }
 }
 
-static int modem_cmd_ok(const char *command, char *response, size_t size)
-{
-    // Private variable(s) declaration
-    int len;
-    int ret;
-
-
-    // Empty the UART
-    modem_flush();
-
-    // Send the command
-    modem_send_at(command);
-    k_msleep(200);
-
-    // Read the response
-    len = modem_read_response(response, size);
-
-
-    // No data received
-    if (len <= 0)
-    {
-        ret = -ETIMEDOUT;
-    }
-
-    // If error is received then command failed
-    else if (strstr(response, "ERROR") != NULL)
-    {
-        ret = -EIO;
-    }
-
-    // If OK received then commmand successfully worked
-    else if (strstr(response, "OK") != NULL)
-    {
-        ret = 0;
-    }
-
-    // If the response is unknown
-    else
-	{
-        ret  = -EIO;
-
-    }
-
-    return ret;
-}
-
-
 void modem_sim_state(void)
 {
     // Private(s) variables declaration
 	char response[128] = {0};
 	int len = 0 ;
+
+	// Empty the UART
+    modem_flush();
 
 	// Send the command to see if the sim is there
     modem_send_at("AT+CPIN?");
@@ -212,14 +167,66 @@ void modem_sim_state(void)
     }
 }
 
+void modem_set_apn(int cid, const char *apn)
+{
+    // Private(s) variables declaration
+    char command[96] = {0};
+    char response[128] = {0};
+    int len = 0;
 
-void modem_sim_network(void)
+    // Build the command, example: AT+CGDCONT=1,"IP","iot.1nce.net"
+    snprintf(command, sizeof(command), "AT+CGDCONT=%d,\"IP\",\"%s\"", cid, apn);
+
+    // Empty the UART
+    modem_flush();
+
+    // Send the command to set the APN
+    modem_send_at(command);
+    k_msleep(200);
+
+    // Get the response
+    len = modem_read_response(response, sizeof(response));
+
+    // If a message is received
+    if (len > 0)
+    {
+        // Check if the modem refused the command
+        if (strstr(response, "ERROR") != NULL)
+        {
+            // Print error
+            LOG_ERR("APN not set: %s", response);
+        }
+
+        // Check if the modem accepted the command
+        else if (strstr(response, "OK") != NULL)
+        {
+            // Print info
+            LOG_INF("APN '%s' set on cid %d", apn, cid);
+        }
+
+        // Unknown response
+        else
+        {
+            // Print warning
+            LOG_WRN("Unexpected response: %s", response);
+        }
+    }
+    else
+    {
+        // Print error
+        LOG_ERR("No message received");
+    }
+}
+void modem_network_register(void)
 {
     // Private(s) variables declaration
 	char response[128] = {0};
 	int len = 0 ;
 
-	// Send the command to see if the sim is there
+	// Empty the UART
+    modem_flush();
+
+	// Send the command to see if the sim as an operator
     modem_send_at("AT+COPS?");
     k_msleep(200);
 
@@ -229,28 +236,171 @@ void modem_sim_network(void)
     // If a message is received
     if (len > 0)
 	{
-         LOG_INF("Reponse modem: %s", response);
-	}
-    else
-    {
-        // Print error
-        LOG_ERR("No message received");
+        // Check if the modem accepted the command
+        if (strstr(response, "OK") != NULL)
+        {
+            // Print info
+            LOG_INF("Opérateur OK");
+        }
+        else
+        {
+            // Print error
+            LOG_ERR("Impossible d'avoir accès a l'operateur");
+        }
     }
 }
 
+int modem_get_registration(void)
+{
+    // Private(s) variables declaration
+	char response[128] = {0};
+	int status = 0;
+	char *p;
+
+	// Empty the UART
+    modem_flush();
+
+	// Send the command to see if modem got 4G
+    modem_send_at("AT+CEREG?");
+    k_msleep(200);
+
+    // Get the repsonse
+    modem_read_response(response, sizeof(response));
+
+    p = strstr(response, "+CEREG:");
+
+    if (p != NULL)
+    {
+        // Find the comma, the status is the character right after it
+        p = strchr(p, ',');
+        if (p != NULL)
+        {
+            // '5' - '0' = 5 (character converted to number)
+            status = p[1] - '0';
+        }
+    }
+
+    LOG_INF("Registration status: %d", status);
+    return status;
+}
+
+// Wait until the modem is registered (home or roaming)
+// Returns 0 if registered, -1 otherwise
+int modem_wait_registered(int max_tries)
+{
+    int status;
+    int ret = -1;
+    int tries = 0;
+    bool done = false;
+
+    while (!done && tries < max_tries)
+    {
+        status = modem_get_registration();
+
+        if (status == 1 || status == 5)
+        {
+            // Registered (5 = roaming, normal with 1NCE)
+            ret = 0;
+            done = true;
+        }
+        else if (status == 3)
+        {
+            // Registration denied, no need to wait
+            LOG_ERR("Registration denied, check the SIM in the 1NCE portal");
+            done = true;
+        }
+        else
+        {
+            // 0, 2, 4 or read error: wait and try again
+            tries++;
+            k_sleep(K_SECONDS(2));
+        }
+    }
+
+    return ret;
+}
+
+// Get the IP address of the modem
+int modem_get_ip(char *ip, size_t size)
+{
+    // Private(s) variables declaration
+    char response[128] = {0};
+    char *start;
+    char *end;
+    int ret = -1;
+
+    // Active data session
+    modem_send_at("AT+CGACT=1");
+    k_msleep(500);
+
+    // Empty the UART
+    modem_flush();
+
+    // Ask the IP address of the profile 1
+    modem_send_at("AT+CGPADDR=1");
+    k_msleep(3000);
+
+    // Get the response
+    modem_read_response(response, sizeof(response));
+
+    // Find the first quote (start of the IP)
+    start = strchr(response, '"');
+
+    if (start != NULL)
+    {
+        // Move just after the quote
+        start++;
+
+        // Find the second quote (end of the IP)
+        end = strchr(start, '"');
+
+        if (end != NULL)
+        {
+            // Put an end of string instead of the second quote
+            *end = '\0';
+
+            // Copy the IP in the buffer given by the caller
+            snprintf(ip, size, "%s", start);
+
+            LOG_INF("IP address: %s", ip);
+            ret = 0;
+        }
+    }
+
+    if (ret != 0)
+    {
+        LOG_ERR("No IP address found: %s", response);
+    }
+
+    return ret;
+}
 
 // task cauldron just to check if modem 4G function work
 void modem_task(void *p1, void *p2, void *p3)
 {
+    char ip[16] ;
 	ARG_UNUSED(p1);
 	ARG_UNUSED(p2);
 	ARG_UNUSED(p3);
     modem_init();
     k_sleep(K_SECONDS(1));
+    modem_sim_state();
+    modem_set_apn(1, "iot.1nce.net");
+
+    modem_network_register();
+
+    if (modem_wait_registered(40) == 0)
+    {
+        LOG_INF("Registered on the network");
+    }
+
+if (modem_get_ip(ip, sizeof(ip)) == 0)
+{
+    LOG_INF("My IP is %s", ip);
+}
 
     while (1)
 	{
-        modem_sim_network();
         k_sleep(K_SECONDS(5));
     }
 }
